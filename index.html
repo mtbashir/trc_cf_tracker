@@ -233,6 +233,27 @@
     .tile[data-dir="out"] .dir { color: #C2410C; }
     .tile[aria-pressed="true"] .dir { color: rgba(255,255,255,.85); }
 
+    /* Repeat the previous combination in one tap */
+    .repeat {
+      background: #FAFBFF; border: 1px dashed var(--border);
+      border-radius: var(--radius); padding: 11px 13px; margin-bottom: 10px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .repeat-t {
+      font-size: 10px; font-weight: 700; letter-spacing: .7px;
+      text-transform: uppercase; color: var(--muted);
+    }
+    .repeat-v {
+      font-size: 12px; font-weight: 700; color: var(--text);
+      margin-top: 2px; overflow-wrap: anywhere;
+    }
+    .tlink {
+      background: none; border: none; color: var(--primary);
+      font-size: 13px; font-weight: 700; cursor: pointer;
+      font-family: inherit; padding: 4px; white-space: nowrap;
+    }
+    .tclear { display: block; margin: 8px auto 0; color: var(--muted); font-weight: 600; }
+
     /* Chips summarising the tile answers on the form screen */
     .chips {
       display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
@@ -485,8 +506,16 @@
 
     <!-- Step 1: tile picker, built from the KEYS lists -->
     <div id="tileScreen" style="display:none;">
+      <div class="repeat" id="repeatRow" style="display:none;">
+        <div style="min-width:0">
+          <div class="repeat-t">Last entry</div>
+          <div class="repeat-v" id="repeatVal"></div>
+        </div>
+        <button type="button" class="tlink" id="repeatBtn">Use again</button>
+      </div>
       <div id="tileHost"></div>
       <button type="button" class="btn-submit" id="continueBtn" disabled>Continue</button>
+      <button type="button" class="tlink tclear" id="clearTilesBtn" style="display:none;">Clear all</button>
     </div>
 
     <form id="form" novalidate style="display:none;">
@@ -544,6 +573,7 @@
   let comboOptionsByFid = {};  // {fid: [option, ...]} — current option list for searchable combo fields
   let tileDefs    = [];        // [{label, colIndex, values, wide}] — fields answered as tiles
   let uploadJobs  = [];        // background receipt uploads still in flight
+  let lastCombo   = {};        // the previous entry's tile answers, per user
   // Fields answered as tiles on the first screen. Override with a _TILES column in KEYS.
   const TILE_DEFAULT = ['Shop', 'Nature', 'Type', 'Paid To Type', 'Paid By', 'Payment Mode'];
   // Nature is the one list whose values carry a direction, so the tiles show it
@@ -695,6 +725,7 @@
   // ══ APP INIT ═════════════════════════════════════════════════════════════
   function initApp(user) {
     currentUser = user;
+    loadCombo();
     loadRecords();
     loadSchemaAndKeys(user);
   }
@@ -1149,21 +1180,29 @@
     });
 
     syncTiles();
+    renderRepeat();
+  }
+
+  // Write a tile answer into its hidden input and bring the group's UI in line.
+  // The change event is what drives the conditional fields (Type -> category).
+  function setTile(def, value) {
+    const el = tileEl(def.colIndex);
+    const sec = document.getElementById(`tg_${def.colIndex}`);
+    if (!el || !sec) return;
+    el.value = value || '';
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    sec.querySelectorAll('.tile').forEach(t => {
+      t.setAttribute('aria-pressed', String(!!el.value && t.dataset.value === el.value));
+    });
+    sec.querySelector('.tgroup-pick').textContent = el.value;
+    sec.dataset.done = el.value ? '1' : '0';
+    sec.dataset.open = el.value ? '0' : '1';
   }
 
   function pickTile(def, value) {
     const el = tileEl(def.colIndex);
     if (!el) return;
-    el.value = (el.value === value) ? '' : value;              // tapping again clears it
-    el.dispatchEvent(new Event('change', { bubbles: true }));  // drives conditional fields
-
-    const sec = document.getElementById(`tg_${def.colIndex}`);
-    sec.querySelectorAll('.tile').forEach(t => {
-      t.setAttribute('aria-pressed', String(t.dataset.value === el.value));
-    });
-    sec.querySelector('.tgroup-pick').textContent = el.value;
-    sec.dataset.done = el.value ? '1' : '0';
-    sec.dataset.open = el.value ? '0' : '1';
+    setTile(def, el.value === value ? '' : value);   // tapping again clears it
 
     if (el.value) {
       const next = tileDefs.filter(d => !(tileEl(d.colIndex) || {}).value)[0];
@@ -1174,7 +1213,70 @@
       }
     }
     syncTiles();
+    renderRepeat();
   }
+
+  // ── Repeat the previous combination ──────────────────────────────────────
+  function comboKey() { return 'trc_combo_' + String(currentUser || '').toLowerCase(); }
+
+  function loadCombo() {
+    try { lastCombo = JSON.parse(localStorage.getItem(comboKey()) || '{}') || {}; }
+    catch (e) { lastCombo = {}; }
+  }
+
+  function saveCombo() {
+    const c = {};
+    tileDefs.forEach(d => {
+      const el = tileEl(d.colIndex);
+      if (el && el.value) c[d.label] = el.value;
+    });
+    lastCombo = c;
+    try { localStorage.setItem(comboKey(), JSON.stringify(c)); } catch (e) { /* private mode */ }
+  }
+
+  function applyCombo() {
+    tileDefs.forEach(d => {
+      const v = lastCombo[d.label];
+      // skip anything that has since been removed from the KEYS list
+      if (v && d.values.indexOf(v) !== -1) setTile(d, v);
+    });
+    const next = tileDefs.filter(d => !(tileEl(d.colIndex) || {}).value)[0];
+    if (next) document.getElementById(`tg_${next.colIndex}`).dataset.open = '1';
+    syncTiles();
+    renderRepeat();
+    window.scrollTo(0, 0);
+  }
+
+  function renderRepeat() {
+    const row = document.getElementById('repeatRow');
+    const clr = document.getElementById('clearTilesBtn');
+    const vals = tileDefs.map(d => lastCombo[d.label]).filter(Boolean);
+    const haveFull = tileDefs.length > 0 && vals.length === tileDefs.length;
+    // only worth offering when something still needs answering
+    row.style.display = (haveFull && tilesLeft() > 0) ? '' : 'none';
+    if (row.style.display === '') document.getElementById('repeatVal').textContent = vals.join(' · ');
+    clr.style.display = tilesLeft() < tileDefs.length ? '' : 'none';
+  }
+
+  function snapshotTiles() {
+    const snap = {};
+    tileDefs.forEach(d => { const el = tileEl(d.colIndex); if (el) snap[d.colIndex] = el.value; });
+    return snap;
+  }
+
+  function restoreTiles(snap) {
+    tileDefs.forEach(d => setTile(d, (snap && snap[d.colIndex]) || ''));
+    const next = tileDefs.filter(d => !(tileEl(d.colIndex) || {}).value)[0];
+    if (next) document.getElementById(`tg_${next.colIndex}`).dataset.open = '1';
+    syncTiles();
+    renderRepeat();
+  }
+
+  document.getElementById('repeatBtn').addEventListener('click', applyCombo);
+  document.getElementById('clearTilesBtn').addEventListener('click', () => {
+    restoreTiles({});
+    window.scrollTo(0, 0);
+  });
 
   function tilesLeft() {
     return tileDefs.filter(d => !(tileEl(d.colIndex) || {}).value).length;
@@ -1334,28 +1436,7 @@
     renderFileList();
   }
 
-  // Clear the tile answers between entries. The first group (the shop) is kept,
-  // since people usually log several transactions from the same place.
-  // keepVal is read BEFORE resetForm() runs, because that clears the hidden inputs
-  // the tiles write into.
-  function resetTiles(keepFirst, keepVal) {
-    tileDefs.forEach((def, i) => {
-      const el = tileEl(def.colIndex);
-      const sec = document.getElementById(`tg_${def.colIndex}`);
-      if (!el || !sec) return;
-      const keep = !!(keepFirst && i === 0 && keepVal);
-      el.value = keep ? keepVal : '';
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      sec.querySelectorAll('.tile').forEach(t =>
-        t.setAttribute('aria-pressed', String(keep && t.dataset.value === keepVal)));
-      sec.querySelector('.tgroup-pick').textContent = el.value;
-      sec.dataset.done = el.value ? '1' : '0';
-      sec.dataset.open = '0';
-    });
-    const next = tileDefs.filter(d => !(tileEl(d.colIndex) || {}).value)[0];
-    if (next) document.getElementById(`tg_${next.colIndex}`).dataset.open = '1';
-    syncTiles();
-  }
+
 
   // ── File upload listener ─────────────────────────────────────────────────
   let attachedFiles = [];
@@ -1488,8 +1569,8 @@
     const parts   = [recordId, ts, typeF ? payload[typeF.name] : '', paidByF ? payload[paidByF.name] : ''];
     const folder  = parts.filter(Boolean).join('_').replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
 
-    // remember the first tile answer (the shop) before the form is cleared
-    const keepTile = tileDefs.length ? (tileEl(tileDefs[0].colIndex) || {}).value : '';
+    // resetForm() clears the hidden inputs the tiles write into, so take a copy first
+    const tileSnap = snapshotTiles();
 
     btn.innerHTML = '<span class="spinner"></span>Saving…';
     try {
@@ -1508,7 +1589,8 @@
         }
 
         resetForm();
-        resetTiles(true, keepTile);
+        restoreTiles(tileSnap);   // the whole combination carries into the next entry
+        saveCombo();
         showStep('tiles');
         loadRecords();
       } else {
